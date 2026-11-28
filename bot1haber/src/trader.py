@@ -72,7 +72,7 @@ def load_bot_config():
         "cooldown_minutes": 60,
         "trader_mode": "Dengeli",
         "trailing_stop": True,
-        "direction_bias": "SHORT"
+        "direction_bias": "BOTH"
     }
     try:
         cpath = get_config_path("config.json")
@@ -885,6 +885,9 @@ def analyze_tf(symbol, tf):
             "macd_cross": macd_cross,
             "trend": "📈" if cur > ema50 else "📉",
             "c": cur, "prev": prev,
+            "o": float(df['o'].iloc[-1]),
+            "h": float(max(df['h'].iloc[-1], df['h'].iloc[-2])),
+            "l": float(min(df['l'].iloc[-1], df['l'].iloc[-2])),
             "ema20": ema20,
             "ema50": ema50,
             "ema65": ema65,
@@ -899,18 +902,19 @@ def analyze_tf(symbol, tf):
         print(f"Analiz hatası ({symbol} {tf}): {e}")
         return None
 
-# ================== STRATEJİ & KARAR MEKANİZMASI (v31 SUPER ENGINE) ==================
+# ================== STRATEJİ & KARAR MEKANİZMASI (v32 OBJEKTİF EMA-RETEST) ==================
 def generate_strategy(rsi15, rsi4h, price, s1, r1, trend4h, candle, atr, div, fvg, is_squeeze,
                       adx=0, btc_trend="", ema50=0, ema65=0, ema200=0,
                       macd_hist=0, macd_cross="", vol_ratio=1.0, plus_di=0, minus_di=0,
-                      funding_rate=0.0, news_sent="", trend1h=""):
+                      funding_rate=0.0, news_sent="", trend1h="",
+                      ema20=0, candle_o=0, candle_h=0, candle_l=0):
     """
-    ÜLGEN v31 Çok Katmanlı Simetrik Strateji Motoru (LONG + SHORT)
+    ÜLGEN v32 Objektif Simetrik Strateji Motoru (Backtest Onaylı: EMA20/50 Retest + 4H/1H/BTC Uyumu)
     """
     cfg = load_bot_config()
     mode = str(cfg.get('trader_mode', 'Dengeli'))
-    direction_bias = str(cfg.get('direction_bias', 'SHORT')).upper()
-    min_adx = {"Muhafazakar": 24, "Dengeli": 20, "Agresif": 16}.get(mode, 20)
+    direction_bias = str(cfg.get('direction_bias', 'BOTH')).upper()
+    min_adx = {"Muhafazakar": 25, "Dengeli": 22, "Agresif": 18}.get(mode, 22)
     min_conf = {"Muhafazakar": 76, "Dengeli": 68, "Agresif": 58}.get(mode, 68)
 
     signal = "NÖTR"
@@ -1050,57 +1054,57 @@ def generate_strategy(rsi15, rsi4h, price, s1, r1, trend4h, candle, atr, div, fv
     bear_conf = max(35, min(95, bear_score))
     margin = 0.004
 
-    # ══════════════════ KARAR MATRİSİ (SHORT ÖNCELİKLİ + 1H ONAYI + SQUEEZE KORUMASI) ══════════════════
+    # ══════════════════ KARAR MATRİSİ (v32 OBJEKTİF SIMETRIK EMA-RETEST + BREAKOUT) ══════════════════
     short_1h_ok = (not trend1h) or (trend1h == "📉")
     long_1h_ok = (not trend1h) or (trend1h == "📈")
+    btc_bull_ok = (not btc_trend) or (btc_trend == "📈")
+    btc_bear_ok = (not btc_trend) or (btc_trend == "📉")
 
-    # Dipte SHORT kovalamama (Short-Squeeze Koruması: 15m RSI < 32 aşırı satım)
+    c_o = candle_o if candle_o > 0 else price
+    c_h = candle_h if candle_h > 0 else price
+    c_l = candle_l if candle_l > 0 else price
+
+    # Aşırı bölge korumaları (dipte SHORT / tepede LONG kovalamama)
     if trend4h == "📉" and rsi15 < 32 and bear_conf >= short_min_conf:
-        desc = f"🛡️ Short-Squeeze Koruması (15D RSI:{rsi15:.0f} aşırı satım — tepki/pullback bekleniyor)"
-        return "NÖTR", desc, 0, logic_diagnostics, []
+        return "NÖTR", f"🛡️ Short-Squeeze Koruması (15D RSI:{rsi15:.0f} aşırı satım — EMA tepkisi bekleniyor)", 0, logic_diagnostics, []
+    if trend4h == "📈" and rsi15 > 72 and bull_conf >= long_min_conf:
+        return "NÖTR", f"🛡️ Tepe Koruması (15D RSI:{rsi15:.0f} aşırı alım — EMA geri çekilmesi bekleniyor)", 0, logic_diagnostics, []
 
-    # 1. BREAKOUT SHORT (Destek kırılımı + 4H & 1H uyumu)
-    if s1 > 0 and price < s1 * (1 - margin) and trend4h == "📉" and short_1h_ok and bear_conf >= short_min_conf:
+    # 1. EMA20/EMA50 RETEST LONG (Backtest kazananı: 4H+1H+BTC yükseliş + EMA dokunuşu + yeşil reddediş)
+    near_ema_long = (ema20 > 0 and c_l <= ema20 * 1.003 and price > ema20) or (ema50 > 0 and c_l <= ema50 * 1.004 and price > ema50)
+    if direction_bias in ("BOTH", "LONG") and trend4h == "📈" and long_1h_ok and btc_bull_ok and near_ema_long and (38 <= rsi15 <= 58) and price >= c_o and plus_di > minus_di and bull_conf >= long_min_conf:
+        signal = "AL"
+        desc = f"🟢 *EMA RETEST LONG:* 4H+1H Boğa Pullback Onayı (Güven: %{bull_conf})"
+        bull_reasons.append("EMA20/50 Geri Çekilme + Boğa Reddedişi (+DI Baskın)")
+        stop_level = price - (2.2 * atr)
+        return signal, desc, stop_level, logic_diagnostics, bull_reasons
+
+    # 2. EMA20/EMA50 RETEST SHORT (Backtest kazananı: 4H+1H+BTC düşüş + EMA dokunuşu + kırmızı reddediş)
+    near_ema_short = (ema20 > 0 and c_h >= ema20 * 0.997 and price < ema20) or (ema50 > 0 and c_h >= ema50 * 0.996 and price < ema50)
+    if direction_bias in ("BOTH", "SHORT") and trend4h == "📉" and short_1h_ok and btc_bear_ok and near_ema_short and (42 <= rsi15 <= 62) and price <= c_o and minus_di > plus_di and bear_conf >= short_min_conf:
         signal = "SAT"
-        desc = f"🚨 *BREAKOUT SHORT:* S1 Kırıldı (Güven: %{bear_conf})"
-        bear_reasons.append(f"S1 Desteği Kırıldı ({s1:.2f}$) + 4H/1H Düşüş")
-        stop_level = price + (1.5 * atr)
+        desc = f"🔴 *EMA RETEST SHORT:* 4H+1H Ayı Pullback Onayı (Güven: %{bear_conf})"
+        bear_reasons.append("EMA20/50 Tepki + Ayı Reddedişi (-DI Baskın)")
+        stop_level = price + (2.2 * atr)
         return signal, desc, stop_level, logic_diagnostics, bear_reasons
 
-    # 2. TEPE / OVERBOUGHT SHORT (Direnç + aşırı alım + 4H & 1H uyumu)
-    if rsi15 > 64 and trend4h == "📉" and short_1h_ok and bear_conf >= short_min_conf and ((r1 > 0 and price >= r1 * 0.985) or (ema50 > 0 and price >= ema50 * 0.992)):
-        signal = "SAT"
-        desc = f"🔴 *TEPE / PULLBACK SHORT:* Direnç + Aşırı Alım (Güven: %{bear_conf})"
-        bear_reasons.append(f"RSI Yüksek ({rsi15:.0f}) + Direnç/EMA50 Bölgesi")
-        stop_level = price + (2.0 * atr)
-        return signal, desc, stop_level, logic_diagnostics, bear_reasons
+    # 3. HACİMLİ BREAKOUT LONG (R1 kırılımı + hacim + DI onayı)
+    if direction_bias in ("BOTH", "LONG") and r1 > 0 and price > r1 * (1 + margin) and trend4h == "📈" and long_1h_ok and btc_bull_ok and vol_ratio >= 1.3 and plus_di > minus_di and bull_conf >= long_min_conf:
+        signal = "AL"
+        desc = f"🌊 *BREAKOUT LONG:* R1 Hacimli Kırıldı (Güven: %{bull_conf})"
+        bull_reasons.append(f"R1 Direnci Kırıldı ({r1:.2f}$) + Hacim ({vol_ratio:.1f}x)")
+        stop_level = price - (1.8 * atr)
+        return signal, desc, stop_level, logic_diagnostics, bull_reasons
 
-    # 3. TREND DEVAM SHORT (SHORT ağırlıklı modda 4H+1H düşüş + EMA50 altı)
-    if direction_bias == "SHORT" and trend4h == "📉" and short_1h_ok and bear_conf >= (short_min_conf + 4) and (ema50 > 0 and price < ema50) and (40 <= rsi15 <= 64) and (minus_di > plus_di or macd_hist < 0):
+    # 4. HACİMLİ BREAKOUT SHORT (S1 kırılımı + hacim + DI onayı)
+    if direction_bias in ("BOTH", "SHORT") and s1 > 0 and price < s1 * (1 - margin) and trend4h == "📉" and short_1h_ok and btc_bear_ok and vol_ratio >= 1.3 and minus_di > plus_di and bear_conf >= short_min_conf:
         signal = "SAT"
-        desc = f"🔻 *TREND SHORT:* 4H+1H Düşüş Devam (Güven: %{bear_conf})"
-        bear_reasons.append("4H+1H Düşüş + EMA50 Altı + Satıcı Momentumu")
+        desc = f"🚨 *BREAKOUT SHORT:* S1 Hacimli Kırıldı (Güven: %{bear_conf})"
+        bear_reasons.append(f"S1 Desteği Kırıldı ({s1:.2f}$) + Hacim ({vol_ratio:.1f}x)")
         stop_level = price + (1.8 * atr)
         return signal, desc, stop_level, logic_diagnostics, bear_reasons
 
-    # 4. BREAKOUT LONG (SHORT ağırlıklı modda yalnızca çok güçlü makro boğa onayıyla)
-    long_macro_ok = long_1h_ok and ((direction_bias != "SHORT") or (adx >= min_adx + 4 and btc_trend == "📈" and (ema200 <= 0 or price > ema200)))
-    if long_macro_ok and r1 > 0 and price > r1 * (1 + margin) and trend4h == "📈" and bull_conf >= long_min_conf:
-        signal = "AL"
-        desc = f"🌊 *BREAKOUT LONG:* R1 Kırıldı (Güven: %{bull_conf})"
-        bull_reasons.append(f"R1 Direnci Kırıldı ({r1:.2f}$)")
-        stop_level = price - (1.5 * atr)
-        return signal, desc, stop_level, logic_diagnostics, bull_reasons
-
-    # 5. DİP / PULLBACK LONG (SHORT ağırlıklı modda çok yüksek eşikle)
-    if long_macro_ok and rsi15 < 32 and trend4h == "📈" and bull_conf >= long_min_conf and ((s1 > 0 and price <= s1 * 1.015) or (ema50 > 0 and price <= ema50 * 1.008)):
-        signal = "AL"
-        desc = f"🟢 *DİP / PULLBACK LONG:* Destek + Aşırı Satım (Güven: %{bull_conf})"
-        bull_reasons.append(f"RSI Aşırı Satım ({rsi15:.0f}) + Destek Bölgesi")
-        stop_level = price - (2.0 * atr)
-        return signal, desc, stop_level, logic_diagnostics, bull_reasons
-
-    desc = f"⏸️ Beklemede (Ayı:%{bear_conf} [Eşik:%{short_min_conf}] | Boğa:%{bull_conf} [Eşik:%{long_min_conf}])"
+    desc = f"⏸️ EMA Retest Bekleniyor (Boğa:%{bull_conf} / Ayı:%{bear_conf} | Eşik:%{min_conf})"
     return signal, desc, stop_level, logic_diagnostics, []
 # ================== GÖRSEL DASHBOARD ==================
 def generate_dashboard_image():
@@ -1276,7 +1280,11 @@ def generate_full_report(live_trade=False):
                 plus_di=d15.get('plus_di', 0), minus_di=d15.get('minus_di', 0),
                 funding_rate=funding_rates.get(coin, 0.0),
                 news_sent=news_sent,
-                trend1h=d1h['trend'] if d1h else ""
+                trend1h=d1h['trend'] if d1h else "",
+                ema20=d15.get('ema20', 0),
+                candle_o=d15.get('o', 0),
+                candle_h=d15.get('h', 0),
+                candle_l=d15.get('l', 0)
             )
             coin_analyses[coin] = {
                 's1': s1, 'r1': r1, 'd15': d15, 'd1h': d1h, 'd4h': d4h,
@@ -1299,11 +1307,11 @@ def generate_full_report(live_trade=False):
     # MESAJ BAŞLANGIÇ (TEMİZ VE KOMPAKT v31)
     # ═══════════════════════════════════════
     cfg_now = load_bot_config()
-    bias_now = str(cfg_now.get('direction_bias', 'SHORT')).upper()
-    bias_label = "🔻 SHORT Odaklı" if bias_now == "SHORT" else ("🔺 LONG Odaklı" if bias_now == "LONG" else "⚖️ Dengeli")
+    bias_now = str(cfg_now.get('direction_bias', 'BOTH')).upper()
+    bias_label = "🔻 SHORT Odaklı" if bias_now == "SHORT" else ("🔺 LONG Odaklı" if bias_now == "LONG" else "⚖️ Objektif (LONG + SHORT)")
     now_str = datetime.now().strftime('%H:%M')
 
-    msg = f"👑 *ÜLGEN v31 • PİYASA RAPORU* (`{now_str}`)\n"
+    msg = f"👑 *ÜLGEN v32 • PİYASA RAPORU* (`{now_str}`)\n"
     msg += f"🎯 *Strateji:* {bias_label} | *Mod:* `{cfg_now.get('trader_mode', 'Dengeli')}`\n"
     msg += f"📰 *Haber Duygusu:* `{news_sent}`\n"
     msg += f"{sentiment.strip()}\n"
@@ -1429,16 +1437,17 @@ if __name__ == "__main__":
     
     # İlk başlangıç mesajı
     cfg_start = load_bot_config()
-    bias_start = str(cfg_start.get('direction_bias', 'SHORT')).upper()
+    bias_start = str(cfg_start.get('direction_bias', 'BOTH')).upper()
+    bias_start_lbl = "Objektif (LONG + SHORT)" if bias_start == "BOTH" else f"{bias_start} Ağırlıklı"
     startup_msg = (
-        f"🚀 *ÜLGEN v31 AKTİF*\n"
+        f"🚀 *ÜLGEN v32 AKTİF*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📊 *Coinler:* `{', '.join(COINS)}`\n"
-        f"🎯 *Odak:* `{'SHORT Ağırlıklı' if bias_start == 'SHORT' else bias_start}` | *Mod:* `{cfg_start.get('trader_mode', 'Dengeli')}`\n"
+        f"🎯 *Strateji:* `EMA Retest ({bias_start_lbl})` | *Mod:* `{cfg_start.get('trader_mode', 'Dengeli')}`\n"
         f"⚡ *Kaldıraç:* `x{cfg_start.get('leverage', LEVERAGE)}` | *Rapor:* `Her 15 dk`\n"
-        f"🛡️ *Koruma:* ADX, Kısmi Kar, İzleyen Stop & Haber Duygusu\n"
+        f"🛡️ *Koruma:* 4H+1H+BTC Uyumu, TP1 %1.5 + Kâr Kilidi, Trailing %2.2\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"_Piyasa takibi başladı._"
+        f"_Objektif piyasa takibi başladı._"
     )
     
     send_telegram_message(startup_msg, silent=True)

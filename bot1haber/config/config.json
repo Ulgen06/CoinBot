@@ -10,5 +10,5 @@
     "cooldown_minutes": 60,
     "trader_mode": "Dengeli",
     "trailing_stop": true,
-    "direction_bias": "SHORT"
+    "direction_bias": "BOTH"
 }
