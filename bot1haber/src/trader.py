@@ -63,9 +63,11 @@ def load_bot_config():
     defaults = {
         "leverage": LEVERAGE,
         "risk_percent": 2,
-        "stop_loss_pct": 2.0,
-        "take_profit_pct": 5.0,
-        "breakeven_pct": 1.3,
+        "stop_loss_pct": 2.2,
+        "take_profit_pct": 4.5,
+        "partial_tp_pct": 1.5,
+        "trailing_start_pct": 2.2,
+        "breakeven_pct": 1.5,
         "max_open_positions": 2,
         "cooldown_minutes": 60,
         "trader_mode": "Dengeli",
@@ -366,8 +368,8 @@ def get_wallet_status(current_prices, idle_reason=""):
         source = pos.get('source', 'Manuel')
         source_badge = "🤖" if "Otomatik" in str(source) else "👤"
         
-        # Hedef Seviyeleri (Stratejiye göre)
-        tp1 = pos['entry'] * (1.03 if pos['type'] == 'LONG' else 0.97)
+        # Hedef Seviyeleri (Stratejiye göre - TP1 %1.5)
+        tp1 = pos['entry'] * (1.015 if pos['type'] == 'LONG' else 0.985)
         sl = pos.get('stop_loss', 0)
         
         pos_details += f"{side_icon} *{symbol}* `{pos['type']} x{pos_lev}` {source_badge}\n"
@@ -415,9 +417,10 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
 
     cfg = load_bot_config()
     cfg_lev = max(1, int(cfg.get('leverage', LEVERAGE)))
-    cfg_sl_pct = max(0.5, float(cfg.get('stop_loss_pct', 2.0))) / 100.0
-    cfg_tp_pct = max(1.0, float(cfg.get('take_profit_pct', 5.0))) / 100.0
-    cfg_be_pct = max(0.6, float(cfg.get('breakeven_pct', 1.3))) / 100.0
+    cfg_sl_pct = max(0.8, float(cfg.get('stop_loss_pct', 2.2))) / 100.0
+    cfg_tp_pct = max(2.0, float(cfg.get('take_profit_pct', 4.5))) / 100.0
+    cfg_partial_tp = max(1.0, float(cfg.get('partial_tp_pct', 1.5))) / 100.0
+    cfg_trail_start = max(1.5, float(cfg.get('trailing_start_pct', 2.2))) / 100.0
     cfg_max_pos = max(1, int(cfg.get('max_open_positions', 2)))
     cfg_cooldown_sec = max(5, int(cfg.get('cooldown_minutes', 60))) * 60
     cfg_trailing = bool(cfg.get('trailing_stop', True))
@@ -438,38 +441,44 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
         # Ham fiyat PNL yüzdesi (kaldıraçsız)
         pnl_now = ((price - pos['entry']) / pos['entry']) if pos['type'] == 'LONG' else ((pos['entry'] - price) / pos['entry'])
 
-        # 0. Erken Breakeven (Fiyat %1.3 lehimize gidince Stop → Giriş, kârı zarara çevirme!)
-        if 'breakeven_hit' not in pos and pnl_now >= cfg_be_pct:
-            pos['breakeven_hit'] = True
-            if pos['type'] == 'LONG':
-                pos['stop_loss'] = max(pos.get('stop_loss', 0), pos['entry'] * 1.001)
-            else:
-                cur_sl = pos.get('stop_loss', 0)
-                pos['stop_loss'] = min(cur_sl, pos['entry'] * 0.999) if cur_sl > 0 else pos['entry'] * 0.999
-            log += f"🛡️ *BREAKEVEN AKTİF:* `{symbol}` (Stop → Giriş: `{pos['stop_loss']:.2f}$`)\n"
-
-        # 1. Kademeli Kar Alım (Partial TP - hedef TP'nin %50'sinde %50 kar al + breakeven)
-        partial_trigger = max(0.022, cfg_tp_pct * 0.5)
-        if 'partial_tp_hit' not in pos and pnl_now >= partial_trigger:
+        # 1. Erken Kademeli Kâr Alımı + Kâr Kilidi (TP1: %1.5 fiyat hareketinde %50 kâr al + Stop'u +%0.25 kâra çek)
+        if 'partial_tp_hit' not in pos and pnl_now >= cfg_partial_tp:
             half_margin = pos['amount'] * 0.5
             profit_usd = half_margin * (pnl_now * pos_lev)
             wallet['available_balance'] += half_margin + profit_usd
             wallet['total_profit'] = wallet.get('total_profit', 0) + profit_usd
-            pos['amount'] *= 0.5
+            pos['amount'] = round(pos['amount'] * 0.5, 2)
             pos['partial_tp_hit'] = True
             pos['breakeven_hit'] = True
-            # Stop'u giriş fiyatına çek (Risk-free / Breakeven)
+
+            # Kalan %50 için stop'u girişin %0.25 lehine çek (kaymada bile eksiye düşmesin)
             if pos['type'] == 'LONG':
-                pos['stop_loss'] = max(pos.get('stop_loss', 0), pos['entry'] * 1.001)
+                pos['stop_loss'] = max(pos.get('stop_loss', 0), pos['entry'] * 1.0025)
             else:
                 cur_sl = pos.get('stop_loss', 0)
-                pos['stop_loss'] = min(cur_sl, pos['entry'] * 0.999) if cur_sl > 0 else pos['entry'] * 0.999
-            log += f"🎯 *KISMİ KAR ALINDI (%50):* `{symbol}` | PNL: `{profit_usd:+.2f}$` (Stop → Giriş)\n"
+                lock_sl = pos['entry'] * 0.9975
+                pos['stop_loss'] = min(cur_sl, lock_sl) if cur_sl > 0 else lock_sl
 
-        # 2. İzleyen Stop (Trailing Stop - config'den kontrol edilir)
-        trail_trigger = max(0.025, cfg_tp_pct * 0.8)
-        if cfg_trailing and pnl_now >= trail_trigger:
-            trail_dist = min(0.02, max(0.008, cfg_sl_pct * 0.7))
+            # Kısmi kârı işlem geçmişine de kaydet (doğru winrate & net PnL takibi için)
+            wallet.setdefault('trade_history', []).append({
+                'timestamp': time.time(),
+                'date': datetime.now().strftime('%Y-%m-%d %H:%M'),
+                'symbol': symbol,
+                'type': f"{pos['type']} (🎯 TP1 %50)",
+                'entry': pos['entry'],
+                'price': price,
+                'amount': round(half_margin, 2),
+                'total': round(half_margin + profit_usd, 2),
+                'pnl_usd': round(profit_usd, 2),
+                'leverage': pos_lev,
+                'source': pos.get('source', 'Otomatik')
+            })
+            wallet['trade_history'] = wallet['trade_history'][-200:]
+            log += f"🎯 *TP1 KISMİ KAR (%50):* `{symbol}` | PNL: `{profit_usd:+.2f}$` (Kalan Stop → Kâr Kilidi `{pos['stop_loss']:.2f}$`)\n"
+
+        # 2. İzleyen Stop (Trailing Stop - %2.2 kârda devreye girer, %0.9 takip mesafesi)
+        if cfg_trailing and pnl_now >= cfg_trail_start:
+            trail_dist = 0.009
             new_sl = price * (1 - trail_dist) if pos['type'] == 'LONG' else price * (1 + trail_dist)
             if pos['type'] == 'LONG':
                 if new_sl > pos.get('stop_loss', 0):
@@ -479,11 +488,10 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
                 if cur_sl == 0 or new_sl < cur_sl:
                     pos['stop_loss'] = new_sl
 
-        # 3. Kâr Alma (Take Profit - config'den okunan hedefin 2 katı veya min %15)
-        full_tp_trigger = max(cfg_tp_pct * 2.0, 0.10)
-        if pnl_now >= full_tp_trigger:
+        # 3. Tam Kâr Alma (Full TP - gerçekçi %4.5 hedef)
+        if pnl_now >= cfg_tp_pct:
             close_condition = True
-            reason = f"💰 KAR ALINDI (%{pnl_now*100:.1f})"
+            reason = f"💰 FULL TP (%{pnl_now*100:.1f})"
 
         # 4. Ters Sinyal ile Kapatma
         if not close_condition:
@@ -566,10 +574,11 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
             rem_min = int((cd_until - time.time()) // 60) + 1
             return f"❄️ `{symbol}` Stop sonrası soğuma süresinde ({rem_min} dk kaldı)."
 
-        # Sabit Risk Bazlı Pozisyon Boyutlandırma (işlem başına kasanın max %risk_percent'i)
-        safe_atr = atr if (atr and atr > 0) else (price * 0.01)
-        atr_dist = min(price * cfg_sl_pct * 1.5, max(price * 0.008, 2.0 * safe_atr))
-        sl_ratio = max(0.008, atr_dist / price)
+        # Sabit Risk Bazlı Pozisyon Boyutlandırma + Nefes Paylı Stop (BTC/ETH min %1.5, TAO/Alt min %2.2)
+        safe_atr = atr if (atr and atr > 0) else (price * 0.015)
+        min_sl_pct = 0.015 if symbol in ("BTCUSDT", "ETHUSDT") else 0.022
+        atr_dist = min(price * cfg_sl_pct * 1.5, max(price * min_sl_pct, 2.2 * safe_atr))
+        sl_ratio = max(min_sl_pct, atr_dist / price)
         total_equity = wallet['available_balance'] + sum(p.get('amount', 0) for p in wallet.get('positions', {}).values())
         risk_usd = total_equity * (cfg_risk_pct / 100.0)
         notional = risk_usd / sl_ratio
@@ -1497,7 +1506,7 @@ if __name__ == "__main__":
                 # B. TAM RAPOR GÖNDER (İşlem açıldı/kapandıysa SESLİ, rutin raporsa SESSİZ)
                 print("\n📝 Tam rapor oluşturuluyor...")
                 report = generate_full_report(live_trade=True)
-                has_trade_event = any(k in report for k in ("🎰 *GİRİŞ:", "🎯 *KISMİ KAR", "🛑 STOP", "💰 KAR ALINDI", "💀 LİKİDASYON"))
+                has_trade_event = any(k in report for k in ("🎰 *GİRİŞ:", "🎯 *TP1 KISMİ KAR", "🛑 STOP", "💰 FULL TP", "💀 LİKİDASYON"))
                 
                 print(f"   ✅ Rapor hazır ({len(report)} karakter)")
                 send_telegram_message(report, silent=not has_trade_event)
