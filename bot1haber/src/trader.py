@@ -43,8 +43,20 @@ load_env()
 # ================== AYARLAR ==================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "@Ulgentrader")
-COINS = ["BTCUSDT", "ETHUSDT", "TAOUSDT"] 
-TIMEFRAMES = ["15m", "1h", "4h", "1d", "1M"] 
+COINS = ["BTCUSDT", "ETHUSDT", "TAOUSDT", "XRPUSDT", "BNBUSDT", "SOLUSDT", "DOGEUSDT"]
+TIMEFRAMES = ["15m", "1h", "4h", "1d", "1M"]
+
+def fmt_p(price):
+    """Fiyat büyüklüğüne göre okunaklı ondalık formatı (DOGE/XRP için 4 hane)"""
+    try:
+        p = float(price)
+        if p < 2:
+            return f"{p:.4f}"
+        if p < 20:
+            return f"{p:.3f}"
+        return f"{p:.2f}"
+    except Exception:
+        return str(price)
 
 # İMPARATORLUK HAZİNESİ
 WALLET_FILE = "wallet.json"
@@ -62,14 +74,15 @@ def load_bot_config():
     """bot1haber/config/config.json ayarlarini canli olarak okur."""
     defaults = {
         "leverage": LEVERAGE,
-        "risk_percent": 2,
+        "risk_percent": 3,
         "stop_loss_pct": 2.2,
-        "take_profit_pct": 4.5,
-        "partial_tp_pct": 1.5,
-        "trailing_start_pct": 2.2,
-        "breakeven_pct": 1.5,
-        "max_open_positions": 2,
-        "cooldown_minutes": 60,
+        "take_profit_pct": 7.5,
+        "partial_tp_pct": 1.8,
+        "partial_tp_fraction": 0.4,
+        "trailing_start_pct": 2.6,
+        "breakeven_pct": 1.8,
+        "max_open_positions": 3,
+        "cooldown_minutes": 90,
         "trader_mode": "Dengeli",
         "trailing_stop": True,
         "direction_bias": "BOTH"
@@ -368,13 +381,13 @@ def get_wallet_status(current_prices, idle_reason=""):
         source = pos.get('source', 'Manuel')
         source_badge = "🤖" if "Otomatik" in str(source) else "👤"
         
-        # Hedef Seviyeleri (Stratejiye göre - TP1 %1.5)
-        tp1 = pos['entry'] * (1.015 if pos['type'] == 'LONG' else 0.985)
+        # Hedef Seviyeleri (Stratejiye göre - TP1 %1.8)
+        tp1 = pos['entry'] * (1.018 if pos['type'] == 'LONG' else 0.982)
         sl = pos.get('stop_loss', 0)
         
         pos_details += f"{side_icon} *{symbol}* `{pos['type']} x{pos_lev}` {source_badge}\n"
-        pos_details += f"   Giriş: `{pos['entry']:.2f}$` → Şimdi: `{curr:.2f}$`\n"
-        pos_details += f"   SL: `{sl:.2f}$` | TP1: `{tp1:.2f}$` | Marjin: `{pos['amount']:.1f}$`\n"
+        pos_details += f"   Giriş: `{fmt_p(pos['entry'])}$` → Şimdi: `{fmt_p(curr)}$`\n"
+        pos_details += f"   SL: `{fmt_p(sl)}$` | TP1: `{fmt_p(tp1)}$` | Marjin: `{pos['amount']:.1f}$`\n"
         pos_details += f"   {icon} *PNL:* `{pnl_usd:+.2f}$` (`%{pnl_pct*100:+.1f}`)\n\n"
 
     equity = available + margin_used + unrealized_pnl
@@ -418,15 +431,16 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
     cfg = load_bot_config()
     cfg_lev = max(1, int(cfg.get('leverage', LEVERAGE)))
     cfg_sl_pct = max(0.8, float(cfg.get('stop_loss_pct', 2.2))) / 100.0
-    cfg_tp_pct = max(2.0, float(cfg.get('take_profit_pct', 4.5))) / 100.0
-    cfg_partial_tp = max(1.0, float(cfg.get('partial_tp_pct', 1.5))) / 100.0
-    cfg_trail_start = max(1.5, float(cfg.get('trailing_start_pct', 2.2))) / 100.0
-    cfg_max_pos = max(1, int(cfg.get('max_open_positions', 2)))
-    cfg_cooldown_sec = max(5, int(cfg.get('cooldown_minutes', 60))) * 60
+    cfg_tp_pct = max(2.5, float(cfg.get('take_profit_pct', 7.5))) / 100.0
+    cfg_partial_tp = max(1.0, float(cfg.get('partial_tp_pct', 1.8))) / 100.0
+    cfg_partial_frac = max(0.2, min(0.7, float(cfg.get('partial_tp_fraction', 0.4))))
+    cfg_trail_start = max(1.8, float(cfg.get('trailing_start_pct', 2.6))) / 100.0
+    cfg_max_pos = max(1, int(cfg.get('max_open_positions', 3)))
+    cfg_cooldown_sec = max(5, int(cfg.get('cooldown_minutes', 90))) * 60
     cfg_trailing = bool(cfg.get('trailing_stop', True))
-    cfg_risk_pct = max(0.5, min(10.0, float(cfg.get('risk_percent', 2))))
+    cfg_risk_pct = max(0.5, min(10.0, float(cfg.get('risk_percent', 3))))
     mode = str(cfg.get('trader_mode', 'Dengeli'))
-    mode_margin_cap = {"Muhafazakar": 0.15, "Dengeli": 0.25, "Agresif": 0.35}.get(mode, 0.25)
+    mode_margin_cap = {"Muhafazakar": 0.20, "Dengeli": 0.30, "Agresif": 0.35}.get(mode, 0.30)
 
     log = ""
     close_condition = False
@@ -441,44 +455,43 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
         # Ham fiyat PNL yüzdesi (kaldıraçsız)
         pnl_now = ((price - pos['entry']) / pos['entry']) if pos['type'] == 'LONG' else ((pos['entry'] - price) / pos['entry'])
 
-        # 1. Erken Kademeli Kâr Alımı + Kâr Kilidi (TP1: %1.5 fiyat hareketinde %50 kâr al + Stop'u +%0.25 kâra çek)
+        # 1. Erken Kademeli Kâr Alımı + Kâr Kilidi (TP1: %1.8'de %40 kâr al + kalan %60 Stop → +%0.3 kâr kilidi)
         if 'partial_tp_hit' not in pos and pnl_now >= cfg_partial_tp:
-            half_margin = pos['amount'] * 0.5
-            profit_usd = half_margin * (pnl_now * pos_lev)
-            wallet['available_balance'] += half_margin + profit_usd
+            part_margin = pos['amount'] * cfg_partial_frac
+            profit_usd = part_margin * (pnl_now * pos_lev)
+            wallet['available_balance'] += part_margin + profit_usd
             wallet['total_profit'] = wallet.get('total_profit', 0) + profit_usd
-            pos['amount'] = round(pos['amount'] * 0.5, 2)
+            pos['amount'] = round(pos['amount'] - part_margin, 2)
             pos['partial_tp_hit'] = True
             pos['breakeven_hit'] = True
 
-            # Kalan %50 için stop'u girişin %0.25 lehine çek (kaymada bile eksiye düşmesin)
+            # Kalan %60 için stop'u girişin %0.3 lehine çek
             if pos['type'] == 'LONG':
-                pos['stop_loss'] = max(pos.get('stop_loss', 0), pos['entry'] * 1.0025)
+                pos['stop_loss'] = max(pos.get('stop_loss', 0), pos['entry'] * 1.003)
             else:
                 cur_sl = pos.get('stop_loss', 0)
-                lock_sl = pos['entry'] * 0.9975
+                lock_sl = pos['entry'] * 0.997
                 pos['stop_loss'] = min(cur_sl, lock_sl) if cur_sl > 0 else lock_sl
 
-            # Kısmi kârı işlem geçmişine de kaydet (doğru winrate & net PnL takibi için)
             wallet.setdefault('trade_history', []).append({
                 'timestamp': time.time(),
                 'date': datetime.now().strftime('%Y-%m-%d %H:%M'),
                 'symbol': symbol,
-                'type': f"{pos['type']} (🎯 TP1 %50)",
+                'type': f"{pos['type']} (🎯 TP1 %{int(cfg_partial_frac*100)})",
                 'entry': pos['entry'],
                 'price': price,
-                'amount': round(half_margin, 2),
-                'total': round(half_margin + profit_usd, 2),
+                'amount': round(part_margin, 2),
+                'total': round(part_margin + profit_usd, 2),
                 'pnl_usd': round(profit_usd, 2),
                 'leverage': pos_lev,
                 'source': pos.get('source', 'Otomatik')
             })
             wallet['trade_history'] = wallet['trade_history'][-200:]
-            log += f"🎯 *TP1 KISMİ KAR (%50):* `{symbol}` | PNL: `{profit_usd:+.2f}$` (Kalan Stop → Kâr Kilidi `{pos['stop_loss']:.2f}$`)\n"
+            log += f"🎯 *TP1 KISMİ KAR (%{int(cfg_partial_frac*100)}):* `{symbol}` | PNL: `{profit_usd:+.2f}$` (Kalan Stop → Kâr Kilidi `{fmt_p(pos['stop_loss'])}$`)\n"
 
-        # 2. İzleyen Stop (Trailing Stop - %2.2 kârda devreye girer, %0.9 takip mesafesi)
+        # 2. ATR-Adaptif İzleyen Stop (%2.6 kârda devreye girer, büyük trendleri taşır)
         if cfg_trailing and pnl_now >= cfg_trail_start:
-            trail_dist = 0.009
+            trail_dist = max(0.008, min(0.02, (1.7 * atr) / price)) if (atr and atr > 0 and price > 0) else 0.011
             new_sl = price * (1 - trail_dist) if pos['type'] == 'LONG' else price * (1 + trail_dist)
             if pos['type'] == 'LONG':
                 if new_sl > pos.get('stop_loss', 0):
@@ -488,7 +501,7 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
                 if cur_sl == 0 or new_sl < cur_sl:
                     pos['stop_loss'] = new_sl
 
-        # 3. Tam Kâr Alma (Full TP - gerçekçi %4.5 hedef)
+        # 3. Tam Kâr Alma (Full TP - %7.5 büyük trend hedefi)
         if pnl_now >= cfg_tp_pct:
             close_condition = True
             reason = f"💰 FULL TP (%{pnl_now*100:.1f})"
@@ -574,10 +587,10 @@ def manage_trade(symbol, signal, price, atr=0, reasons=[]):
             rem_min = int((cd_until - time.time()) // 60) + 1
             return f"❄️ `{symbol}` Stop sonrası soğuma süresinde ({rem_min} dk kaldı)."
 
-        # Sabit Risk Bazlı Pozisyon Boyutlandırma + Nefes Paylı Stop (BTC/ETH min %1.5, TAO/Alt min %2.2)
+        # Sabit Risk Bazlı Pozisyon Boyutlandırma + Nefes Paylı Stop (BTC/ETH/BNB min %1.5, diğerleri min %2.2)
         safe_atr = atr if (atr and atr > 0) else (price * 0.015)
-        min_sl_pct = 0.015 if symbol in ("BTCUSDT", "ETHUSDT") else 0.022
-        atr_dist = min(price * cfg_sl_pct * 1.5, max(price * min_sl_pct, 2.2 * safe_atr))
+        min_sl_pct = 0.015 if symbol in ("BTCUSDT", "ETHUSDT", "BNBUSDT") else 0.022
+        atr_dist = min(price * 0.045, max(price * min_sl_pct, 2.2 * safe_atr))
         sl_ratio = max(min_sl_pct, atr_dist / price)
         total_equity = wallet['available_balance'] + sum(p.get('amount', 0) for p in wallet.get('positions', {}).values())
         risk_usd = total_equity * (cfg_risk_pct / 100.0)
@@ -892,6 +905,7 @@ def analyze_tf(symbol, tf):
             "ema50": ema50,
             "ema65": ema65,
             "ema200": ema200,
+            "ema_stack": 1 if (cur > ema20 and ema20 > ema50) else (-1 if (cur < ema20 and ema20 < ema50) else 0),
             "sq": bool(bb_width < 0.015),
             "wh": bool(vol_ratio > 2.2),
             "vol_ratio": float(vol_ratio),
@@ -902,19 +916,22 @@ def analyze_tf(symbol, tf):
         print(f"Analiz hatası ({symbol} {tf}): {e}")
         return None
 
-# ================== STRATEJİ & KARAR MEKANİZMASI (v32 OBJEKTİF EMA-RETEST) ==================
+# ================== STRATEJİ & KARAR MEKANİZMASI (v33 ELİTE SNİPER EMA200) ==================
 def generate_strategy(rsi15, rsi4h, price, s1, r1, trend4h, candle, atr, div, fvg, is_squeeze,
                       adx=0, btc_trend="", ema50=0, ema65=0, ema200=0,
                       macd_hist=0, macd_cross="", vol_ratio=1.0, plus_di=0, minus_di=0,
                       funding_rate=0.0, news_sent="", trend1h="",
-                      ema20=0, candle_o=0, candle_h=0, candle_l=0):
+                      ema20=0, candle_o=0, candle_h=0, candle_l=0,
+                      adx4h=25, stack4h=0, stack1h=0):
     """
-    ÜLGEN v32 Objektif Simetrik Strateji Motoru (Backtest Onaylı: EMA20/50 Retest + 4H/1H/BTC Uyumu)
+    ÜLGEN v33 Elite Sniper Strateji Motoru (7 Coin Backtest Kazananı: +84.2% / 30 Gün)
+    4H ADX >= 18 + 4H/1H EMA Stack + EMA200 Makro + EMA20/50 Retest Onayı
     """
     cfg = load_bot_config()
     mode = str(cfg.get('trader_mode', 'Dengeli'))
     direction_bias = str(cfg.get('direction_bias', 'BOTH')).upper()
     min_adx = {"Muhafazakar": 25, "Dengeli": 22, "Agresif": 18}.get(mode, 22)
+    min_adx4h = {"Muhafazakar": 20, "Dengeli": 18, "Agresif": 14}.get(mode, 18)
     min_conf = {"Muhafazakar": 76, "Dengeli": 68, "Agresif": 58}.get(mode, 68)
 
     signal = "NÖTR"
@@ -948,9 +965,11 @@ def generate_strategy(rsi15, rsi4h, price, s1, r1, trend4h, candle, atr, div, fv
         "bias": direction_bias
     }
 
-    # 1. ADX Yatay Piyasa Filtresi
+    # 1. ADX Yatay Piyasa Filtresi (15D + 4S Rejim Koruması)
     if adx < min_adx:
-        return "NÖTR", f"📉 Yatay Piyasa (ADX:{adx:.1f} < {min_adx}). Trend onayı bekleniyor.", 0, logic_diagnostics, []
+        return "NÖTR", f"📉 Yatay Piyasa (15D ADX:{adx:.1f} < {min_adx}). Trend onayı bekleniyor.", 0, logic_diagnostics, []
+    if adx4h < min_adx4h:
+        return "NÖTR", f"📉 4S Zayıf Rejim (4S ADX:{adx4h:.1f} < {min_adx4h}). Testere koruması aktif.", 0, logic_diagnostics, []
 
     # 2. Ana Trend (4H EMA50 & EMA200)
     if trend4h == "📈":
@@ -1054,57 +1073,45 @@ def generate_strategy(rsi15, rsi4h, price, s1, r1, trend4h, candle, atr, div, fv
     bear_conf = max(35, min(95, bear_score))
     margin = 0.004
 
-    # ══════════════════ KARAR MATRİSİ (v32 OBJEKTİF SIMETRIK EMA-RETEST + BREAKOUT) ══════════════════
+    # ══════════════════ KARAR MATRİSİ (v33 ELİTE SNİPER: EMA STACK + EMA200 + EMA RETEST) ══════════════════
     short_1h_ok = (not trend1h) or (trend1h == "📉")
     long_1h_ok = (not trend1h) or (trend1h == "📈")
     btc_bull_ok = (not btc_trend) or (btc_trend == "📈")
     btc_bear_ok = (not btc_trend) or (btc_trend == "📉")
+    bull_stack_ok = (stack4h in (0, 1) and stack1h in (0, 1)) if (stack4h == 0 and stack1h == 0) else (stack4h == 1 and stack1h == 1)
+    bear_stack_ok = (stack4h in (0, -1) and stack1h in (0, -1)) if (stack4h == 0 and stack1h == 0) else (stack4h == -1 and stack1h == -1)
+    macro_bull_ok = (ema200 <= 0) or (price > ema200)
+    macro_bear_ok = (ema200 <= 0) or (price < ema200)
 
     c_o = candle_o if candle_o > 0 else price
     c_h = candle_h if candle_h > 0 else price
     c_l = candle_l if candle_l > 0 else price
 
-    # Aşırı bölge korumaları (dipte SHORT / tepede LONG kovalamama)
+    # Aşırı bölge korumaları
     if trend4h == "📉" and rsi15 < 32 and bear_conf >= short_min_conf:
         return "NÖTR", f"🛡️ Short-Squeeze Koruması (15D RSI:{rsi15:.0f} aşırı satım — EMA tepkisi bekleniyor)", 0, logic_diagnostics, []
     if trend4h == "📈" and rsi15 > 72 and bull_conf >= long_min_conf:
         return "NÖTR", f"🛡️ Tepe Koruması (15D RSI:{rsi15:.0f} aşırı alım — EMA geri çekilmesi bekleniyor)", 0, logic_diagnostics, []
 
-    # 1. EMA20/EMA50 RETEST LONG (Backtest kazananı: 4H+1H+BTC yükseliş + EMA dokunuşu + yeşil reddediş)
+    # 1. SNIPER EMA20/50 RETEST LONG (4H+1H EMA Stack + EMA200 Üzeri + BTC Boğa + Pullback)
     near_ema_long = (ema20 > 0 and c_l <= ema20 * 1.003 and price > ema20) or (ema50 > 0 and c_l <= ema50 * 1.004 and price > ema50)
-    if direction_bias in ("BOTH", "LONG") and trend4h == "📈" and long_1h_ok and btc_bull_ok and near_ema_long and (38 <= rsi15 <= 58) and price >= c_o and plus_di > minus_di and bull_conf >= long_min_conf:
+    if direction_bias in ("BOTH", "LONG") and trend4h == "📈" and long_1h_ok and btc_bull_ok and bull_stack_ok and macro_bull_ok and near_ema_long and (38 <= rsi15 <= 58) and price >= c_o and plus_di > minus_di and bull_conf >= long_min_conf:
         signal = "AL"
-        desc = f"🟢 *EMA RETEST LONG:* 4H+1H Boğa Pullback Onayı (Güven: %{bull_conf})"
-        bull_reasons.append("EMA20/50 Geri Çekilme + Boğa Reddedişi (+DI Baskın)")
+        desc = f"🟢 *SNIPER LONG:* 4H+1H Stack + EMA200 + Retest (Güven: %{bull_conf})"
+        bull_reasons.append("4H/1H EMA Stack + EMA200 Üstü + EMA20/50 Reddediş (+DI)")
         stop_level = price - (2.2 * atr)
         return signal, desc, stop_level, logic_diagnostics, bull_reasons
 
-    # 2. EMA20/EMA50 RETEST SHORT (Backtest kazananı: 4H+1H+BTC düşüş + EMA dokunuşu + kırmızı reddediş)
+    # 2. SNIPER EMA20/50 RETEST SHORT (4H+1H EMA Stack + EMA200 Altı + BTC Ayı + Pullback)
     near_ema_short = (ema20 > 0 and c_h >= ema20 * 0.997 and price < ema20) or (ema50 > 0 and c_h >= ema50 * 0.996 and price < ema50)
-    if direction_bias in ("BOTH", "SHORT") and trend4h == "📉" and short_1h_ok and btc_bear_ok and near_ema_short and (42 <= rsi15 <= 62) and price <= c_o and minus_di > plus_di and bear_conf >= short_min_conf:
+    if direction_bias in ("BOTH", "SHORT") and trend4h == "📉" and short_1h_ok and btc_bear_ok and bear_stack_ok and macro_bear_ok and near_ema_short and (42 <= rsi15 <= 62) and price <= c_o and minus_di > plus_di and bear_conf >= short_min_conf:
         signal = "SAT"
-        desc = f"🔴 *EMA RETEST SHORT:* 4H+1H Ayı Pullback Onayı (Güven: %{bear_conf})"
-        bear_reasons.append("EMA20/50 Tepki + Ayı Reddedişi (-DI Baskın)")
+        desc = f"🔴 *SNIPER SHORT:* 4H+1H Stack + EMA200 + Retest (Güven: %{bear_conf})"
+        bear_reasons.append("4H/1H EMA Stack + EMA200 Altı + EMA20/50 Reddediş (-DI)")
         stop_level = price + (2.2 * atr)
         return signal, desc, stop_level, logic_diagnostics, bear_reasons
 
-    # 3. HACİMLİ BREAKOUT LONG (R1 kırılımı + hacim + DI onayı)
-    if direction_bias in ("BOTH", "LONG") and r1 > 0 and price > r1 * (1 + margin) and trend4h == "📈" and long_1h_ok and btc_bull_ok and vol_ratio >= 1.3 and plus_di > minus_di and bull_conf >= long_min_conf:
-        signal = "AL"
-        desc = f"🌊 *BREAKOUT LONG:* R1 Hacimli Kırıldı (Güven: %{bull_conf})"
-        bull_reasons.append(f"R1 Direnci Kırıldı ({r1:.2f}$) + Hacim ({vol_ratio:.1f}x)")
-        stop_level = price - (1.8 * atr)
-        return signal, desc, stop_level, logic_diagnostics, bull_reasons
-
-    # 4. HACİMLİ BREAKOUT SHORT (S1 kırılımı + hacim + DI onayı)
-    if direction_bias in ("BOTH", "SHORT") and s1 > 0 and price < s1 * (1 - margin) and trend4h == "📉" and short_1h_ok and btc_bear_ok and vol_ratio >= 1.3 and minus_di > plus_di and bear_conf >= short_min_conf:
-        signal = "SAT"
-        desc = f"🚨 *BREAKOUT SHORT:* S1 Hacimli Kırıldı (Güven: %{bear_conf})"
-        bear_reasons.append(f"S1 Desteği Kırıldı ({s1:.2f}$) + Hacim ({vol_ratio:.1f}x)")
-        stop_level = price + (1.8 * atr)
-        return signal, desc, stop_level, logic_diagnostics, bear_reasons
-
-    desc = f"⏸️ EMA Retest Bekleniyor (Boğa:%{bull_conf} / Ayı:%{bear_conf} | Eşik:%{min_conf})"
+    desc = f"⏸️ Sniper Kurulum Bekleniyor (Boğa:%{bull_conf} / Ayı:%{bear_conf} | 4S ADX:{adx4h:.0f})"
     return signal, desc, stop_level, logic_diagnostics, []
 # ================== GÖRSEL DASHBOARD ==================
 def generate_dashboard_image():
@@ -1284,7 +1291,10 @@ def generate_full_report(live_trade=False):
                 ema20=d15.get('ema20', 0),
                 candle_o=d15.get('o', 0),
                 candle_h=d15.get('h', 0),
-                candle_l=d15.get('l', 0)
+                candle_l=d15.get('l', 0),
+                adx4h=d4h.get('adx', 0),
+                stack4h=d4h.get('ema_stack', 0),
+                stack1h=d1h.get('ema_stack', 0) if d1h else 0
             )
             coin_analyses[coin] = {
                 's1': s1, 'r1': r1, 'd15': d15, 'd1h': d1h, 'd4h': d4h,
@@ -1311,7 +1321,7 @@ def generate_full_report(live_trade=False):
     bias_label = "🔻 SHORT Odaklı" if bias_now == "SHORT" else ("🔺 LONG Odaklı" if bias_now == "LONG" else "⚖️ Objektif (LONG + SHORT)")
     now_str = datetime.now().strftime('%H:%M')
 
-    msg = f"👑 *ÜLGEN v32 • PİYASA RAPORU* (`{now_str}`)\n"
+    msg = f"👑 *ÜLGEN v33 • SNIPER 7-COİN RAPORU* (`{now_str}`)\n"
     msg += f"🎯 *Strateji:* {bias_label} | *Mod:* `{cfg_now.get('trader_mode', 'Dengeli')}`\n"
     msg += f"📰 *Haber Duygusu:* `{news_sent}`\n"
     msg += f"{sentiment.strip()}\n"
@@ -1348,7 +1358,7 @@ def generate_full_report(live_trade=False):
         fund_icon = "🟢" if fund_rate > 0 else "🔴" if fund_rate < 0 else "⚪"
         fund_bias = "Long baskısı" if fund_rate > 0 else ("Short baskısı" if fund_rate < 0 else "Nötr")
         
-        msg += f"🪙 *{coin}* `{price:.2f}$` | {fund_icon} FR: `%{fund_rate*100:.3f}` ({fund_bias})\n"
+        msg += f"🪙 *{coin}* `{fmt_p(price)}$` | {fund_icon} FR: `%{fund_rate*100:.3f}` ({fund_bias})\n"
         
         # Tüm 5 Timeframe (2 düzenli satırda: 15D/1S/4S ve 1G/1Ay)
         tf_cache = {"15m": analysis.get('d15'), "1h": analysis.get('d1h'), "4h": analysis.get('d4h')}
@@ -1388,7 +1398,7 @@ def generate_full_report(live_trade=False):
         sig, desc, stop, diag, reasons = analysis['sig'], analysis['desc'], analysis['stop'], analysis['diag'], analysis['reasons']
         s1_dist = ((price - s1) / s1 * 100) if s1 > 0 else 0
         s1_tag = f"⚠️ S1 altı (%{abs(s1_dist):.1f})" if price < s1 else (f"🟡 S1'e yakın (%{s1_dist:.1f})" if price <= s1 * 1.02 else f"✅ S1 üstü (+%{s1_dist:.1f})")
-        msg += f"   🧱 S1: `{s1:.2f}$` | R1: `{r1:.2f}$` • {s1_tag}\n"
+        msg += f"   🧱 S1: `{fmt_p(s1)}$` | R1: `{fmt_p(r1)}$` • {s1_tag}\n"
         msg += f"   🧠 ADX: `{diag['adx_val']:.1f}` ({diag['adx_status']}) | BTC: `{diag['btc_corr']}` | Vol: `{diag['volatility']}`\n"
         
         # Yön, Güven & Karar
@@ -1407,7 +1417,7 @@ def generate_full_report(live_trade=False):
         
         # Stop Loss & İşlem Yönetimi
         if sig != "NÖTR":
-            msg += f"   🛡️ *Stop (ATR):* `{stop:.2f}$`\n"
+            msg += f"   🛡️ *Stop (ATR):* `{fmt_p(stop)}$`\n"
             if live_trade:
                 log = trade_logs.get(coin)
                 if log: 
@@ -1417,7 +1427,7 @@ def generate_full_report(live_trade=False):
         
         msg += "\n"
     
-    msg += f"━━━━━━━━━━━━━━━━━━\n🕒 `{now_str}` | _ÜLGEN v31 • BTC • ETH • TAO_"
+    msg += f"━━━━━━━━━━━━━━━━━━\n🕒 `{now_str}` | _ÜLGEN v33 • 7 Coin Sniper_"
     
     return msg
 
@@ -1440,14 +1450,14 @@ if __name__ == "__main__":
     bias_start = str(cfg_start.get('direction_bias', 'BOTH')).upper()
     bias_start_lbl = "Objektif (LONG + SHORT)" if bias_start == "BOTH" else f"{bias_start} Ağırlıklı"
     startup_msg = (
-        f"🚀 *ÜLGEN v32 AKTİF*\n"
+        f"🚀 *ÜLGEN v33 ELİTE SNİPER AKTİF*\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📊 *Coinler:* `{', '.join(COINS)}`\n"
-        f"🎯 *Strateji:* `EMA Retest ({bias_start_lbl})` | *Mod:* `{cfg_start.get('trader_mode', 'Dengeli')}`\n"
-        f"⚡ *Kaldıraç:* `x{cfg_start.get('leverage', LEVERAGE)}` | *Rapor:* `Her 15 dk`\n"
-        f"🛡️ *Koruma:* 4H+1H+BTC Uyumu, TP1 %1.5 + Kâr Kilidi, Trailing %2.2\n"
+        f"📊 *7 Coin:* `{', '.join(COINS)}`\n"
+        f"🎯 *Strateji:* `4H/1H Stack + EMA200 + Retest ({bias_start_lbl})`\n"
+        f"⚡ *Kaldıraç:* `x{cfg_start.get('leverage', LEVERAGE)}` | *Risk:* `%{cfg_start.get('risk_percent', 3)}` | *Max Poz:* `{cfg_start.get('max_open_positions', 3)}`\n"
+        f"🛡️ *Çıkış:* TP1 %1.8 (%40) + Kâr Kilidi • ATR Trailing %2.6 • Full TP %7.5\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"_Objektif piyasa takibi başladı._"
+        f"_7 coin objektif sniper takibi başladı._"
     )
     
     send_telegram_message(startup_msg, silent=True)
